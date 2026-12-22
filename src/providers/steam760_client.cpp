@@ -533,8 +533,19 @@ bool Client::WriteGame(const std::string& name, const Bytes& bytes,
         commit(false);
         throw;
     }
-    if (commit(true).Number(1) != 1) throw Error("cloud_upload_not_committed");
-    return true;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        try {
+            if (commit(true).Number(1) == 1) return true;
+            if (attempt == 2) break;
+        } catch (const Error& error) {
+            // A duplicate commit means an earlier attempt already landed. Other
+            // generic failures are worth a bounded retry before reporting back.
+            if (error.result == 29) return true;
+            if (attempt == 2 || error.result != 2) throw;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250 * (attempt + 1)));
+    }
+    throw Error("cloud_upload_not_committed");
 }
 
 bool Client::Delete(const std::string& name, uint64_t batchId) {
@@ -542,7 +553,12 @@ bool Client::Delete(const std::string& name, uint64_t batchId) {
     request.Text(1, name);
     request.Number(2, AppId);
     if (batchId) request.Number(3, batchId);
-    Call("Cloud.Delete#1", request.Encode());
+    try {
+        Call("Cloud.Delete#1", request.Encode());
+    } catch (const Error& error) {
+        // Deletes are idempotent; DuplicateRequest means the file is already gone.
+        if (error.result != 29) throw;
+    }
     if (batchId) return true;
     std::vector<File> files;
     List(files);

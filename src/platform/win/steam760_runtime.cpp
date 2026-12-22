@@ -299,7 +299,8 @@ void RecordFileOutcome(const AppKey& key, uint64_t id, const std::string& name, 
     else found->second.failures.insert(name);
 }
 
-void ValidateBatchCompletion(const AppKey& key, const std::vector<PB::Field>& fields) {
+void ValidateBatchCompletion(const AppKey& key, const std::vector<PB::Field>& fields,
+                             bool requireUploadsSettled = true) {
     const auto requested = Number(fields, 2);
     std::lock_guard lock(stateMutex);
     const auto found = batches.find(key);
@@ -310,14 +311,16 @@ void ValidateBatchCompletion(const AppKey& key, const std::vector<PB::Field>& fi
         return std::get<0>(file) == key.first && std::get<1>(file) == key.second &&
                state.batchId == requested;
     };
-    if (!found->second.failures.empty() ||
-        std::any_of(uploads.begin(), uploads.end(), [&](const auto& entry) {
-            return inBatch(entry.first, entry.second.state);
-        }) ||
-        std::any_of(httpUploads.begin(), httpUploads.end(), [&](const auto& entry) {
-            return inBatch(entry.first, entry.second);
-        }))
+    size_t pending = 0;
+    for (const auto& entry : uploads)
+        if (inBatch(entry.first, entry.second.state)) ++pending;
+    for (const auto& entry : httpUploads)
+        if (inBatch(entry.first, entry.second)) ++pending;
+    if (!found->second.failures.empty() || (requireUploadsSettled && pending)) {
+        LOG("[Steam760] Batch completion app=%u batch=%llu rejected: %zu failed file(s), %zu pending upload(s)",
+            key.second, requested, found->second.failures.size(), pending);
         throw Steam760Native::Error("cloud_batch_incomplete");
+    }
 }
 
 void FinishBatch(const AppKey& key, uint64_t batchId) {
@@ -325,7 +328,10 @@ void FinishBatch(const AppKey& key, uint64_t batchId) {
     {
         std::lock_guard lock(stateMutex);
         const auto found = batches.find(key);
-        if (found != batches.end() && found->second.id == batchId) batches.erase(found);
+        if (found != batches.end() && found->second.id == batchId) {
+            batches.erase(found);
+            ActiveGameBatchCount().fetch_sub(1, std::memory_order_acq_rel);
+        }
         for (auto it = uploads.begin(); it != uploads.end();) {
             if (std::get<0>(it->first) == key.first && std::get<1>(it->first) == key.second &&
                 it->second.state.batchId == batchId) {
@@ -418,6 +424,12 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
         CheckGeneration(current);
         committed = client.WriteGame(NativeName(appId, name), bytes, pending.timestamp,
                                      pending.platforms, pending.state.batchId);
+    } catch (const Steam760Native::Error& error) {
+        LOG("[Steam760] Upload failed app=%u file=%s batch=%llu: %s (eresult=%d)",
+            appId, name.c_str(), static_cast<unsigned long long>(pending.state.batchId),
+            error.what(), error.result);
+        RecordFileOutcome({account, appId}, pending.state.batchId, name, false);
+        throw;
     } catch (...) {
         RecordFileOutcome({account, appId}, pending.state.batchId, name, false);
         throw;
@@ -547,7 +559,11 @@ RpcResult Run(const CloudRpc::Context& context, const std::string& method,
     const bool beginBatch = method == CloudIntercept::RPC_BEGIN_BATCH;
     const bool completeBatch = method == CloudIntercept::RPC_COMPLETE_BATCH ||
                                method == "Cloud.CompleteAppUploadBatch#1";
-    if (completeBatch) ValidateBatchCompletion(key, fields);
+    // CompleteAppUploadBatchBlocking is a wait-for-uploads barrier: Steam sends
+    // it while transfers are still in flight. Only the non-blocking completion
+    // notification requires locally settled uploads.
+    if (completeBatch)
+        ValidateBatchCompletion(key, fields, method != CloudIntercept::RPC_COMPLETE_BATCH);
     if (method == CloudIntercept::RPC_EXIT_SYNC || method == CloudIntercept::RPC_CONFLICT ||
         method == CloudIntercept::RPC_TRANSFER_REPORT) {
         if (!client.Notify(method.c_str(), rewritten))
@@ -563,6 +579,8 @@ RpcResult Run(const CloudRpc::Context& context, const std::string& method,
         if (!id) throw Steam760Native::Error("invalid_cloud_batch");
         std::lock_guard lock(stateMutex);
         CheckGeneration(current);
+        if (!batches.contains(key))
+            ActiveGameBatchCount().fetch_add(1, std::memory_order_acq_rel);
         batches[key] = UploadBatch{id, {}};
     } else if (completeBatch) FinishBatch(key, Number(fields, 2));
     return RestoreResponse(method, appId, response);
@@ -662,6 +680,7 @@ void Shutdown() {
     httpUploads.clear();
     sharedUploads.clear();
     batches.clear();
+    ActiveGameBatchCount().store(0, std::memory_order_release);
     runtimeContext.store(nullptr, std::memory_order_release);
 }
 
