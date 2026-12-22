@@ -3,6 +3,8 @@
 #include "cr_api.h"
 #include "common.h"
 
+namespace CloudRpc { class Backend; }
+
 namespace CloudIntercept {
 
 // CNetPacket struct (passed as second arg to RecvPkt)
@@ -56,6 +58,7 @@ const std::string& GetSteamPath();
 void AddNamespaceApp(uint32_t appId);
 void RemoveNamespaceApp(uint32_t appId);
 bool IsNamespaceApp(uint32_t appId);
+CloudRpc::Backend* GetCloudRpcBackend();
 // outAdded/outRemoved may be null.
 void SetNamespaceApps(const uint32_t* appIds, uint32_t count,
                       size_t* outAdded, size_t* outRemoved);

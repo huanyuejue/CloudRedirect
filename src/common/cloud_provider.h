@@ -5,8 +5,12 @@
 #include <cstdint>
 #include <memory>
 
-// Cloud storage provider interface.
-// Paths are relative with forward slashes: "{accountId}/{appId}/blobs/{filename}"
+// Repository callers use CloudRedirect metadata and content-addressed blobs.
+// File callers manage the provider's game files through the same logical
+// account/app/path namespace; the adapter owns the physical storage layout.
+enum class CloudProviderView { Repository, Files };
+
+// Cloud storage provider interface. Paths are relative with forward slashes.
 
 class ICloudProvider {
 public:
@@ -15,6 +19,11 @@ public:
     virtual ~ICloudProvider() = default;
 
     virtual const char* Name() const = 0;
+
+    virtual bool RequiresSteamSession() const { return false; }
+    virtual const char* FileLayout() const { return "repository"; }
+    // Session providers publish the identity observed by their latest listing.
+    virtual std::string StorageIdentity() const { return {}; }
 
     virtual bool Init(const std::string& configPath) = 0;
 
@@ -119,7 +128,9 @@ public:
     }
 };
 
-std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name);
+std::unique_ptr<ICloudProvider> CreateCloudProvider(
+    const std::string& name,
+    CloudProviderView view = CloudProviderView::Repository);
 
 std::string ResolveProviderTokenPath(const std::string& configDir,
                                      const std::string& configJson,

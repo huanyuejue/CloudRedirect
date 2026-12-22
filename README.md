@@ -43,6 +43,7 @@ CloudRedirect for Windows consists of a C++ DLL and a WPF companion app:
 - **S3-Compatible** - AWS S3, MinIO, Backblaze B2, Wasabi, DigitalOcean Spaces, and any self-hosted S3 server.
 - **Local folder / mapped drive** - by request of literally one user.
 - **WebDAV** - 通用 WebDAV 服务端（Nextcloud/ownCloud、Alist/OpenList、坚果云、群晖、IIS、Apache mod_dav 等），支持 Basic/Digest/NTLM/Negotiate/Bearer/匿名与自签证书。
+- **Steam 760 云端** - 把 Lua 游戏的云存档写到当前登录账号的 Steam AppID 760 云存储，按 `fsl/<appId>/` 分游戏存放。无需第三方账号，要求 Steam 运行且已登录；与截图共用 760 配额。配置 `"provider": "steam760"`，并在 `config.json` 写绝对路径 `steam_path`。
 
 With more to come over time. 
 
@@ -79,6 +80,24 @@ With more to come over time.
 - `extra_headers`：附加请求头，例如 IIS 的 `Translate: f`。
 
 凭据文件可直接写明文 JSON，DLL 首次读取时会用 DPAPI 加密回写；修改配置后需重启 Steam。部分服务端（如 IIS）需要自行启用 WebDAV 发布并调整请求体大小限制。
+
+### Steam 760 云端
+
+将 Lua 游戏的云存档写入当前登录 Steam 账号的 AppID 760 云存储，不依赖外部存储账号。DLL 直接使用 Steam 客户端的 UnifiedMessages 会话，要求 Steam 正在运行且已登录；Steam 未运行时 CLI 会返回 `steam_pipe_unavailable`。
+
+- `config.json`：`"provider": "steam760"`，以及 Steam 安装目录的绝对路径 `"steam_path"`（宿主 FSL 切到该 provider 时写入）。
+- 游戏文件放在 `fsl/<appId>/<相对路径>`；CloudRedirect 自身的元数据仍放在 `cr/<accountId>/...`，两者都在 AppID 760 的云存储内。
+- 配额与 AppID 760 的其它数据（Steam 截图等）共用，读取 `Cloud.ClientGetAppQuotaUsage#1` 返回的 `existing_bytes` / `existing_files` / `max_num_bytes` / `max_num_files`；上限以服务端返回值为准。
+
+CLI（`cloud_redirect_cli.exe`，或以 `--cli` 加载 DLL 的宿主）：
+
+```
+cloud_redirect_cli.exe provider-info steam760
+cloud_redirect_cli.exe provider-quota steam760 <init.json>
+cloud_redirect_cli.exe provider-files steam760 <init.json> <request.json>
+```
+
+`init.json` 至少包含 `{"steam_path":"..."}`；`provider-files` 的 `request.json` 使用 `{"operation":"list","path":""}`、`read` / `write` 配合 `payload_path`、`delete` 配合文件逻辑路径。返回 JSON 的 `success`、`entries[{path,size,modified_time}]`、`used_bytes`、`max_bytes` 等字段由宿主 FSL 消费。
 
 ## Usage (Windows)
 

@@ -1,4 +1,5 @@
 #include "cloud_intercept.h"
+#include "cloud_rpc_backend.h"
 #include "metadata_sync.h"
 #include "rpc_handlers.h"
 #include "stats_handlers.h"
@@ -515,7 +516,18 @@ struct CompleteBatchInFlightMark {
 static std::unordered_set<uint32_t> g_namespaceApps;
 static std::mutex g_namespaceAppsMutex;
 
+// Optional native RPC backend (steam760). 其它 provider 不建后端，仍走旧路径。
+static std::unique_ptr<CloudRpc::Backend> g_cloudRpcBackendOwner;
+static std::atomic<CloudRpc::Backend*> g_cloudRpcBackend{nullptr};
+
+CloudRpc::Backend* GetCloudRpcBackend() {
+    return g_cloudRpcBackend.load(std::memory_order_acquire);
+}
+
 bool IsNamespaceApp(uint32_t appId) {
+    // A redirected wrapper can enter the direct hook while it is yielding.
+    if (auto* backend = GetCloudRpcBackend(); backend && backend->IsReservedApp(appId))
+        return false;
     std::lock_guard<std::mutex> lock(g_namespaceAppsMutex);
     return g_namespaceApps.count(appId) > 0;
 }
@@ -1875,17 +1887,24 @@ const std::string& GetSteamPath() {
 
 // Serialize a protobuf message body object to raw bytes
 // SEH helpers (cannot use __try in functions with C++ objects)
-static uint64_t SEH_ByteSize(void* bodyObj) {
-    if (!bodyObj) return 0;
+static bool SEH_TryByteSize(void* bodyObj, uint64_t* size) {
+    if (!bodyObj) return false;
     __try {
         uintptr_t vtable = *(uintptr_t*)bodyObj;
         using ByteSizeFn = uint64_t(__fastcall*)(void* self);
         ByteSizeFn byteSize = (ByteSizeFn)(*(uintptr_t*)(vtable + 64));
-        return byteSize(bodyObj);
+        *size = byteSize(bodyObj);
+        return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         LOG("[VtHook] EXCEPTION in ByteSize: code=0x%08X", GetExceptionCode());
-        return 0;
+        return false;
     }
+}
+
+static uint64_t SEH_ByteSize(void* bodyObj) {
+    uint64_t size = 0;
+    SEH_TryByteSize(bodyObj, &size);
+    return size;
 }
 
 static ptrdiff_t SEH_SerializeToArray(void* bodyObj, uint8_t* buf, uint64_t expectedSize) {
@@ -1987,6 +2006,53 @@ static bool SEH_WriteResponseHeader(void* respHeader, int32_t eresult = 1) {
     }
 }
 
+// Unlike the legacy serializer, distinguish an empty protobuf from a failure.
+// A failed read must remain distinct from an empty protobuf message.
+static bool TrySerializeNativeBody(void* bodyObj, std::vector<uint8_t>& bytes) {
+    uint64_t size = 0;
+    if (!g_serializeToArray || !SEH_TryByteSize(bodyObj, &size) || size > 16 * 1024 * 1024)
+        return false;
+    bytes.resize(static_cast<size_t>(size));
+    if (size == 0) return true;
+    ptrdiff_t written = SEH_SerializeToArray(bodyObj, bytes.data(), size);
+    if (written < 0) return false;
+    bytes.resize(static_cast<size_t>(written));
+    return true;
+}
+
+// A namespace-filtered response may be an empty (but valid) protobuf message.
+static bool ParseNativeBody(void* bodyObj, const std::vector<uint8_t>& bytes) {
+    static const uint8_t empty = 0;
+    return SEH_ParseFromArray(bodyObj, bytes.empty() ? &empty : bytes.data(),
+                             static_cast<int>(bytes.size())) != 0;
+}
+
+static std::optional<int32_t> NativeQueryResult(void* responseHeader, int* flags) {
+    if (!responseHeader) return flags ? std::optional<int32_t>(flags[3]) : std::nullopt;
+    std::vector<uint8_t> bytes;
+    if (!TrySerializeNativeBody(responseHeader, bytes)) return std::nullopt;
+    const auto fields = PB::Parse(bytes.data(), bytes.size());
+    const auto* result = PB::FindField(fields, HDR_ERESULT);
+    return result ? std::optional<int32_t>(static_cast<int32_t>(result->varintVal))
+                  : std::nullopt;
+}
+
+static bool WriteNativeResponse(const RpcResult& result, void* body, void* header,
+                                int* flags, bool wrapper) {
+    if (!body || !ParseNativeBody(body, result.body.Data())) return false;
+    if (header && !SEH_WriteResponseHeader(header, result.eresult)) return false;
+    if (flags) {
+        flags[2] = wrapper ? 0 : 1;
+        flags[3] = result.eresult;
+        if (!wrapper) flags[4] = 0;
+    }
+    return true;
+}
+
+static const CloudRpc::NativeAccess kNativeRpcAccess{
+    TrySerializeNativeBody, ParseNativeBody, NativeQueryResult, WriteNativeResponse,
+};
+
 // CProtoBufMsg 内 header/body 指针的位置随 Steam 版本漂移：1791918634 上 body 在 +0x38
 // （更早的版本在 +0x30），这里不再写死偏移——首次处理 Cloud RPC 时按候选偏移试读并序列化，
 // 谁能解出非零 appId 谁就是真正的 body；探测结果本进程内常驻复用，header 恒为 body-8。
@@ -2023,7 +2089,11 @@ static bool ProbeWrapperBodyOff(const char* methodName, void* request,
         auto bytes = SerializeBodyToBytes(candidate);
         if (bytes.empty()) continue;
         auto fields = PB::Parse(bytes.data(), bytes.size());
-        if (CloudRpcUtils::ExtractAppId(methodName, fields) == 0) continue;
+        auto* backend = GetCloudRpcBackend();
+        uint32_t appId = backend
+            ? backend->ExtractAppId(methodName, bytes)
+            : CloudRpcUtils::ExtractAppId(methodName, fields);
+        if (appId == 0) continue;
         g_cpbBodyOff.store(off, std::memory_order_relaxed);
         LOG("[VtHook] CProtoBufMsg layout: body at +0x%X (%zu bytes, probed)", off, bytes.size());
         *outOff = off;
@@ -2125,6 +2195,14 @@ static bool __fastcall ServiceMethodDirectHook(void* thisptr, const char* method
 
     if (strncmp(methodName, "Cloud.", 6) != 0) {
         return g_originalSlot4(thisptr, methodName, requestBody, responseBody, flags);
+    }
+
+    if (auto* backend = GetCloudRpcBackend()) {
+        return backend->Request(
+            {methodName, requestBody, responseBody, nullptr, nullptr, flags, false},
+            kNativeRpcAccess, [&](int* resultFlags) {
+                return g_originalSlot4(thisptr, methodName, requestBody, responseBody, resultFlags);
+            });
     }
 
     // Only intercept the RPCs known to use slot 4 directly (zero-alloc check via strcmp)
@@ -2394,6 +2472,22 @@ static bool __fastcall ServiceMethodHook(void* thisptr, const char* methodName,
 
     if (strncmp(methodName, "Cloud.", 6) != 0) {
         return g_originalSlot5(thisptr, methodName, request, response, flags);
+    }
+
+    if (auto* backend = GetCloudRpcBackend()) {
+        void* reqBody = nullptr;
+        std::vector<uint8_t> reqBytes;
+        if (g_cpbBodyOff.load(std::memory_order_relaxed) != 0)
+            reqBody = SEH_ReadMsgField(request, bodyOff);
+        else if (!ProbeWrapperBodyOff(methodName, request, &bodyOff, &reqBody, &reqBytes))
+            return g_originalSlot5(thisptr, methodName, request, response, flags);
+        return backend->Request(
+            {methodName, reqBody, SEH_ReadMsgField(response, bodyOff),
+             SEH_ReadMsgField(request, bodyOff - 8),
+             SEH_ReadMsgField(response, bodyOff - 8), reinterpret_cast<int*>(flags), true},
+            kNativeRpcAccess, [&](int*) {
+                return g_originalSlot5(thisptr, methodName, request, response, flags);
+            });
     }
 
     // Check if it's a Cloud RPC we handle (zero-alloc check via strcmp)
@@ -2688,6 +2782,20 @@ static bool __fastcall NotificationWrapperHook(void* thisptr, const char* method
         return g_originalSlot8(thisptr, methodName, request);
     }
 
+    if (auto* backend = GetCloudRpcBackend()) {
+        uint32_t off = bodyOff;
+        void* body = nullptr;
+        std::vector<uint8_t> bytes;
+        if (g_cpbBodyOff.load(std::memory_order_relaxed) != 0)
+            body = SEH_ReadMsgField(request, off);
+        else if (!ProbeWrapperBodyOff(methodName, request, &off, &body, &bytes))
+            return g_originalSlot8(thisptr, methodName, request);
+        void* header = SEH_ReadMsgField(request, off - 8);
+        return backend->Notification(
+            {methodName, body, nullptr, header}, kNativeRpcAccess,
+            [&] { return g_originalSlot8(thisptr, methodName, request); });
+    }
+
     if (!request) {
         LOG("[VtHook-Notif] %s: null request, passing through", methodName);
         return g_originalSlot8(thisptr, methodName, request);
@@ -2785,6 +2893,12 @@ static bool __fastcall NotificationDirectHook(void* thisptr, const char* methodN
     // Only intercept Cloud.* notifications
     if (strncmp(methodName, "Cloud.", 6) != 0) {
         return g_originalSlot7(thisptr, methodName, bodyObj, flags);
+    }
+
+    if (auto* backend = GetCloudRpcBackend()) {
+        return backend->Notification(
+            {methodName, bodyObj, nullptr, nullptr, nullptr, flags}, kNativeRpcAccess,
+            [&] { return g_originalSlot7(thisptr, methodName, bodyObj, flags); });
     }
 
     uint32_t realAppId = CheckNotificationNamespaceApp(methodName, bodyObj);
@@ -4927,19 +5041,29 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         std::string providerName = cfg["provider"].str();
         std::string providerKey = providerName;
         for (auto& c : providerKey) c = (char)tolower((unsigned char)c);
+        g_cloudRpcBackendOwner = CloudRpc::CreateBackend(providerKey, {
+            g_steamPath, GetAccountId,
+            [](uint32_t accountId) {
+                SetAccountId(accountId);
+                HttpServer::SetAccountId(accountId);
+            }, IsNamespaceApp, blobRoot,
+        });
+        g_cloudRpcBackend.store(g_cloudRpcBackendOwner.get(), std::memory_order_release);
+        if (!providerKey.empty() && providerKey != "local")
+            provider = CreateCloudProvider(providerName);
         std::string tokenPath = cfg["token_path"].str();
         // 宿主可能只写 provider + token_paths（或依赖约定文件名），
         // 这里按 CLI 相同的规则回退解析，避免因 token_path 缺失退回纯本地模式。
-        if (tokenPath.empty() && providerKey != "folder" && providerKey != "local") {
+        if (tokenPath.empty() && providerKey != "folder" && providerKey != "local" &&
+            !(provider && provider->RequiresSteamSession())) {
             size_t sep = configPath.find_last_of("\\/");
             std::string cfgDir = (sep == std::string::npos) ? "" : configPath.substr(0, sep + 1);
             tokenPath = ResolveProviderTokenPath(cfgDir, configStr, providerKey);
         }
 
         if (!providerKey.empty() && providerKey != "local") {
-            provider = CreateCloudProvider(providerName);
             if (provider) {
-                std::string initPath = tokenPath;
+                std::string initPath = provider->RequiresSteamSession() ? configPath : tokenPath;
                 std::string syncPath = cfg["sync_path"].str();
                 if (providerKey == "folder" && !syncPath.empty()) {
                     initPath = syncPath;
@@ -4974,6 +5098,13 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             }
         } else {
             LOG("[NS] Config: provider='%s' -- local-only mode", providerName.c_str());
+        }
+        // The backend is created before provider init. If that init fails the
+        // message above promises local-only mode, so do not keep intercepting
+        // Cloud RPCs through a backend whose provider never initialized.
+        if (!provider && g_cloudRpcBackendOwner) {
+            g_cloudRpcBackend.store(nullptr, std::memory_order_release);
+            g_cloudRpcBackendOwner.reset();
         }
 
         auto& maxUploadVal = cfg["max_upload_mb"];
@@ -6850,6 +6981,10 @@ bool OnSendPkt(void* thisptr, const uint8_t* data, uint32_t size) {
     auto methodSv = PB::GetString(pkt.header, HDR_TARGET_JOB_NAME);
     if (methodSv.empty()) return false;
 
+    // An overriding RPC backend owns its Cloud requests and transport.
+    // Leave packets that escaped the native hooks on that transport.
+    if (GetCloudRpcBackend() && methodSv.starts_with("Cloud.")) return false;
+
     // Fast early-out: only care about Cloud.* methods (zero-alloc via string_view)
     bool isCloudMethod = (methodSv.size() >= 6 && methodSv.substr(0, 6) == "Cloud.");
 
@@ -7358,6 +7493,10 @@ static void ShutdownImpl() {
     // Upload current lua state before cloud provider shuts down
     if (g_syncLuas) UploadLuaOnShutdown();
 
+    if (auto* backend = GetCloudRpcBackend()) backend->Shutdown();
+    // Hooks may still be unwinding; the backend object stays alive for them via
+    // the owner, but new dispatches must stop selecting it.
+    g_cloudRpcBackend.store(nullptr, std::memory_order_release);
     ShutdownRpcHandlers();
 
     // Wait for all pending cloud uploads (including lua) to finish

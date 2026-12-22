@@ -12,6 +12,7 @@
 #include "log.h"
 #include "file_util.h"
 #include "http_server.h"
+#include "cloud_rpc_backend.h"
 
 #include <atomic>
 #include <mutex>
@@ -81,7 +82,9 @@ bool CR_HandleCloudRpc(const char* method, uint32_t appId,
     using namespace CloudIntercept;
     std::optional<RpcResult> result;
 
-    if (strcmp(method, RPC_GET_CHANGELIST) == 0)       result = HandleGetChangelist(appId, fields);
+    if (auto* backend = GetCloudRpcBackend(); backend && strncmp(method, "Cloud.", 6) == 0)
+        result = backend->Handle(method, appId, accountId, fields);
+    else if (strcmp(method, RPC_GET_CHANGELIST) == 0)  result = HandleGetChangelist(appId, fields);
     else if (strcmp(method, RPC_LAUNCH_INTENT) == 0)   result = HandleLaunchIntent(appId, fields);
     else if (strcmp(method, RPC_SUSPEND_SESSION) == 0)  result = HandleSuspendSession(appId, fields);
     else if (strcmp(method, RPC_RESUME_SESSION) == 0)   result = HandleResumeSession(appId, fields);
@@ -184,6 +187,7 @@ void CR_DrainPlaytimeUpdates(void) {
 void CR_Shutdown(void) {
     if (g_crInitDone.load(std::memory_order_acquire)) {
         LOG("[CR_API] Shutdown requested");
+        g_crInitDone.store(false, std::memory_order_release);
         CloudIntercept::Shutdown();
     }
 }

@@ -11,6 +11,9 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#ifdef _WIN32
+#include "steam760_client.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -137,6 +140,369 @@ static std::string JsonError(const std::string& message) {
 
 static std::string JsonSuccess() {
     return JsonObject({{"success", JsonBool(true)}});
+}
+
+static constexpr size_t kProviderRequestLimit = 4 * 1024 * 1024;
+static constexpr size_t kProviderPayloadLimit = 64 * 1024 * 1024;
+
+static bool IsValidUtf8(const std::string& text) {
+    for (size_t i = 0; i < text.size();) {
+        uint32_t code = static_cast<unsigned char>(text[i++]);
+        if (code < 0x80) continue;
+        size_t following;
+        uint32_t minimum;
+        if (code >= 0xc2 && code <= 0xdf) {
+            following = 1; minimum = 0x80; code &= 0x1f;
+        } else if (code >= 0xe0 && code <= 0xef) {
+            following = 2; minimum = 0x800; code &= 0x0f;
+        } else if (code >= 0xf0 && code <= 0xf4) {
+            following = 3; minimum = 0x10000; code &= 7;
+        } else {
+            return false;
+        }
+        if (following > text.size() - i) return false;
+        while (following--) {
+            const auto next = static_cast<unsigned char>(text[i++]);
+            if ((next & 0xc0) != 0x80) return false;
+            code = (code << 6) | (next & 0x3f);
+        }
+        if (code < minimum || code > 0x10ffff ||
+            (code >= 0xd800 && code <= 0xdfff)) return false;
+    }
+    return true;
+}
+
+// The file-management boundary accepts only a strict JSON object of strings.
+// The shared configuration parser intentionally accepts a wider syntax.
+class ProviderRequestParser {
+public:
+    explicit ProviderRequestParser(const std::string& text) : text_(text) {}
+
+    bool Parse(std::map<std::string, std::string>& fields) {
+        if (!IsValidUtf8(text_) || !Consume('{')) return false;
+        if (Consume('}')) return AtEnd();
+        do {
+            std::string key, value;
+            if (!String(key) || !Consume(':') || !String(value) ||
+                !fields.emplace(std::move(key), std::move(value)).second)
+                return false;
+            if (Consume('}')) return AtEnd();
+        } while (Consume(','));
+        return false;
+    }
+
+private:
+    void Whitespace() {
+        while (position_ < text_.size() &&
+               (text_[position_] == ' ' || text_[position_] == '\t' ||
+                text_[position_] == '\r' || text_[position_] == '\n')) ++position_;
+    }
+
+    bool Consume(char token) {
+        Whitespace();
+        if (position_ == text_.size() || text_[position_] != token) return false;
+        ++position_;
+        return true;
+    }
+
+    bool AtEnd() {
+        Whitespace();
+        return position_ == text_.size();
+    }
+
+    bool HexCode(uint32_t& code) {
+        code = 0;
+        if (text_.size() - position_ < 4) return false;
+        for (int i = 0; i < 4; ++i) {
+            const char c = text_[position_++];
+            uint32_t digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else return false;
+            code = (code << 4) | digit;
+        }
+        return true;
+    }
+
+    static void AppendCode(std::string& value, uint32_t code) {
+        if (code < 0x80) {
+            value += static_cast<char>(code);
+        } else if (code < 0x800) {
+            value += static_cast<char>(0xc0 | (code >> 6));
+            value += static_cast<char>(0x80 | (code & 0x3f));
+        } else if (code < 0x10000) {
+            value += static_cast<char>(0xe0 | (code >> 12));
+            value += static_cast<char>(0x80 | ((code >> 6) & 0x3f));
+            value += static_cast<char>(0x80 | (code & 0x3f));
+        } else {
+            value += static_cast<char>(0xf0 | (code >> 18));
+            value += static_cast<char>(0x80 | ((code >> 12) & 0x3f));
+            value += static_cast<char>(0x80 | ((code >> 6) & 0x3f));
+            value += static_cast<char>(0x80 | (code & 0x3f));
+        }
+    }
+
+    bool String(std::string& value) {
+        if (!Consume('"')) return false;
+        while (position_ < text_.size()) {
+            const auto c = static_cast<unsigned char>(text_[position_++]);
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') {
+                value += static_cast<char>(c);
+                continue;
+            }
+            if (position_ == text_.size()) return false;
+            switch (text_[position_++]) {
+                case '"': value += '"'; break;
+                case '\\': value += '\\'; break;
+                case '/': value += '/'; break;
+                case 'b': value += '\b'; break;
+                case 'f': value += '\f'; break;
+                case 'n': value += '\n'; break;
+                case 'r': value += '\r'; break;
+                case 't': value += '\t'; break;
+                case 'u': {
+                    uint32_t code;
+                    if (!HexCode(code)) return false;
+                    if (code >= 0xd800 && code <= 0xdbff) {
+                        if (text_.size() - position_ < 6 ||
+                            text_[position_] != '\\' || text_[position_ + 1] != 'u')
+                            return false;
+                        position_ += 2;
+                        uint32_t low;
+                        if (!HexCode(low) || low < 0xdc00 || low > 0xdfff) return false;
+                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    } else if (code >= 0xdc00 && code <= 0xdfff) {
+                        return false;
+                    }
+                    AppendCode(value, code);
+                    break;
+                }
+                default: return false;
+            }
+        }
+        return false;
+    }
+
+    const std::string& text_;
+    size_t position_ = 0;
+};
+
+static bool IsAbsoluteLocalPath(const std::string& path) {
+    return !path.empty() && path.find('\0') == std::string::npos &&
+           IsValidUtf8(path) && FileUtil::Utf8ToPath(path).is_absolute();
+}
+
+static bool IsLogicalProviderPath(const std::string& path, bool listing) {
+    if (path.empty()) return listing;
+    if (path.front() == '/' || path.find_first_of("\\:") != std::string::npos ||
+        path.find('\0') != std::string::npos) return false;
+    for (size_t start = 0; start < path.size();) {
+        const size_t slash = path.find('/', start);
+        const std::string part = path.substr(start, slash - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (slash == std::string::npos) return true;
+        start = slash + 1;
+        if (start == path.size()) return listing;
+    }
+    return false;
+}
+
+static bool ReadBoundedFile(const std::string& path, size_t limit,
+                            std::vector<uint8_t>& data, std::string& error) {
+    const auto localPath = FileUtil::LongPath(FileUtil::Utf8ToPath(path));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(localPath, ec) || ec) {
+        error = "Local input must be a readable regular file";
+        return false;
+    }
+    std::ifstream input(localPath, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (!input || size < 0) {
+        error = "Cannot read local input file";
+        return false;
+    }
+    if (static_cast<uint64_t>(size) > limit) {
+        error = "Local input file exceeds byte limit";
+        return false;
+    }
+    data.resize(static_cast<size_t>(size));
+    input.seekg(0);
+    if (!data.empty()) input.read(reinterpret_cast<char*>(data.data()), data.size());
+    if (!input || input.peek() != std::char_traits<char>::eof()) {
+        error = "Cannot read a complete local input file";
+        return false;
+    }
+    return true;
+}
+
+static std::string ProviderResponse(const std::string& name, const ICloudProvider* provider,
+                                    bool success,
+                                    std::vector<std::pair<std::string, std::string>> fields = {}) {
+    std::vector<std::pair<std::string, std::string>> response = {
+        {"success", JsonBool(success)},
+        {"provider", JsonString(name)},
+        {"layout", JsonString(provider ? provider->FileLayout() : "")},
+        {"requires_steam_session", JsonBool(provider && provider->RequiresSteamSession())},
+    };
+    response.insert(response.end(), fields.begin(), fields.end());
+    return JsonObject(response);
+}
+
+static std::string CmdProviderInfo(const std::string& name) {
+    auto provider = CreateCloudProvider(name, CloudProviderView::Files);
+    if (!provider) return ProviderResponse(name, nullptr, false,
+        {{"error", JsonString("Unknown provider: " + name)}});
+    // Capability inspection never initializes a provider or opens a Steam session.
+    return ProviderResponse(name, provider.get(), true);
+}
+
+static std::string CmdProviderQuota(const std::string& name, const std::string& initPath) {
+    auto provider = CreateCloudProvider(name, CloudProviderView::Files);
+    auto fail = [&](const std::string& error) {
+        return ProviderResponse(name, provider.get(), false, {{"error", JsonString(error)}});
+    };
+    if (!provider) return fail("Unknown provider: " + name);
+    if (name != "steam760") return fail("provider-quota is only available for steam760");
+#ifndef _WIN32
+    return fail("provider-quota is only available on Windows");
+#else
+    if (!IsAbsoluteLocalPath(initPath)) return fail("init_path must be an absolute local path");
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!ReadBoundedFile(initPath, kProviderRequestLimit, bytes, error)) return fail(error);
+    try {
+        const auto config = Json::Parse(std::string(bytes.begin(), bytes.end()));
+        const auto steamPath = config["steam_path"].str();
+        if (!provider->Init(initPath)) return fail("Failed to initialize provider");
+        Steam760Native::Client client(steamPath);
+        const auto quota = client.QueryQuota();
+        provider->Shutdown();
+        return ProviderResponse(name, provider.get(), true, {
+            {"identity", JsonString(std::to_string(client.AccountId()))},
+            {"used_bytes", std::to_string(quota.usedBytes)},
+            {"used_files", std::to_string(quota.usedFiles)},
+            {"max_bytes", std::to_string(quota.maxBytes)},
+            {"max_files", std::to_string(quota.maxFiles)},
+        });
+    } catch (const std::exception& error) {
+        provider->Shutdown();
+        return fail(std::string("Failed to query provider quota: ") + error.what());
+    }
+#endif
+}
+
+static std::string CmdProviderFiles(const std::string& name, const std::string& initPath,
+                                     const std::string& requestPath) {
+    auto provider = CreateCloudProvider(name, CloudProviderView::Files);
+    auto reply = [&](bool success,
+                     std::vector<std::pair<std::string, std::string>> fields = {}) {
+        fields.emplace_back("identity", JsonString(provider ? provider->StorageIdentity() : ""));
+        return ProviderResponse(name, provider.get(), success, std::move(fields));
+    };
+    auto fail = [&](const std::string& error) {
+        return reply(false, {{"error", JsonString(error)}});
+    };
+    if (!provider) return fail("Unknown provider: " + name);
+    try {
+        if (!IsAbsoluteLocalPath(initPath) || !IsAbsoluteLocalPath(requestPath))
+            return fail("init_path and request_file must be absolute local paths");
+
+        std::vector<uint8_t> requestBytes;
+        std::string error;
+        if (!ReadBoundedFile(requestPath, kProviderRequestLimit, requestBytes, error))
+            return fail(error);
+        const std::string request(requestBytes.begin(), requestBytes.end());
+        std::map<std::string, std::string> fields;
+        if (!ProviderRequestParser(request).Parse(fields))
+            return fail("Request must be a complete JSON object with unique string fields");
+        for (const auto& field : fields) {
+            if (field.first != "operation" && field.first != "path" && field.first != "payload_path")
+                return fail("Unknown request field: " + field.first);
+        }
+        if (!fields.count("operation") || !fields.count("path"))
+            return fail("Request requires string operation and path fields");
+        const auto& operation = fields.at("operation");
+        const auto& path = fields.at("path");
+        const bool listing = operation == "list";
+        const bool reading = operation == "read";
+        const bool writing = operation == "write";
+        if (!listing && !reading && !writing && operation != "delete" && operation != "check")
+            return fail("Unknown file operation: " + operation);
+        if (!IsLogicalProviderPath(path, listing))
+            return fail("path must be a normalized relative path with forward slashes");
+        if (reading || writing) {
+            if (!fields.count("payload_path") || !IsAbsoluteLocalPath(fields.at("payload_path")))
+                return fail("read and write require an absolute local payload_path");
+        } else if (fields.count("payload_path")) {
+            return fail("payload_path is only allowed for read and write");
+        }
+
+        std::vector<uint8_t> data;
+        if (writing && !ReadBoundedFile(fields.at("payload_path"), kProviderPayloadLimit, data, error))
+            return fail(error);
+        struct ShutdownProvider {
+            ICloudProvider* provider;
+            ~ShutdownProvider() { provider->Shutdown(); }
+        } shutdown{provider.get()};
+        if (!provider->Init(initPath)) return fail("Failed to initialize provider");
+        if (!provider->IsAuthenticated()) return fail("Provider is not authenticated");
+
+        if (listing) {
+            std::vector<ICloudProvider::FileInfo> files;
+            bool complete = false;
+            if (!provider->ListChecked(path, files, &complete)) {
+                // ListChecked hides the provider exception to keep sync's boolean contract.
+                // The file view is interactive, so retry once to surface why it failed.
+                std::string detail = "Failed to list provider files";
+                try {
+                    (void)provider->List(path);
+                } catch (const std::exception& error) {
+                    detail += std::string(": ") + error.what();
+                }
+                return reply(false, {{"error", JsonString(detail)},
+                                     {"complete", JsonBool(false)}, {"entries", "[]"}});
+            }
+            std::ostringstream entries;
+            entries << '[';
+            bool first = true;
+            for (const auto& file : files) {
+                if (!first) entries << ',';
+                entries << JsonObject({
+                    {"path", JsonString(file.path)},
+                    {"size", std::to_string(file.size)},
+                    {"modified_time", std::to_string(file.modifiedTime)},
+                });
+                first = false;
+            }
+            entries << ']';
+            return reply(true, {{"complete", JsonBool(complete)}, {"entries", entries.str()}});
+        }
+        if (operation == "check") {
+            const auto exists = provider->CheckExists(path);
+            if (exists == ICloudProvider::ExistsStatus::Error)
+                return fail("Failed to check provider file");
+            return reply(true, {{"exists", JsonBool(exists == ICloudProvider::ExistsStatus::Exists)}});
+        }
+        if (operation == "delete") {
+            if (!provider->Remove(path)) return fail("Provider rejected file deletion");
+            return reply(true, {{"accepted", JsonBool(true)}});
+        }
+        if (writing) {
+            if (!provider->Upload(path, data.data(), data.size()))
+                return fail("Failed to write provider file");
+        } else {
+            if (!provider->Download(path, data)) return fail("Failed to read provider file");
+            if (data.size() > kProviderPayloadLimit) return fail("Provider file exceeds payload byte limit");
+            if (!FileUtil::AtomicWriteBinary(fields.at("payload_path"), data.data(), data.size()))
+                return fail("Failed to write local payload file");
+        }
+        return reply(true, {{"size", std::to_string(data.size())}});
+    } catch (const std::exception& error) {
+        return fail(std::string("Provider file request failed: ") + error.what());
+    }
 }
 
 std::string CmdAuthStatus(const std::string& provider) {
@@ -1279,6 +1645,9 @@ bool IsCliMode(int argc, char** argv) {
 static void PrintUsage() {
     fprintf(stderr, "Usage: cloud_redirect --cli <command> [args...]\n");
     fprintf(stderr, "\nCommands:\n");
+    fprintf(stderr, "  provider-info <provider>                  Inspect file capabilities without initialization\n");
+    fprintf(stderr, "  provider-files <provider> <init_path> <request_file>  Manage files using a JSON request and binary payload file\n");
+    fprintf(stderr, "  provider-quota <provider> <init_path>      Read provider storage usage and limit (steam760)\n");
     fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
     fprintf(stderr, "  list-remote-app-ids <provider> <account_id>  List app IDs in cloud (fast)\n");
@@ -1308,7 +1677,26 @@ int RunCli(int argc, char** argv) {
     const char* command = argv[2];
     std::string result;
     
-    if (strcmp(command, "auth-status") == 0) {
+    if (strcmp(command, "provider-info") == 0 || strcmp(command, "provider-files") == 0) {
+        const bool info = strcmp(command, "provider-info") == 0;
+        if (argc != (info ? 4 : 6)) {
+            const std::string name = argc > 3 ? argv[3] : "";
+            auto provider = CreateCloudProvider(name, CloudProviderView::Files);
+            result = ProviderResponse(name, provider.get(), false,
+                {{"error", JsonString(info ? "provider-info requires <provider>" :
+                    "provider-files requires <provider> <absolute init_path> <absolute request_file>")}});
+        } else {
+            result = info ? CmdProviderInfo(argv[3]) : CmdProviderFiles(argv[3], argv[4], argv[5]);
+        }
+    }
+    else if (strcmp(command, "provider-quota") == 0) {
+        if (argc != 5) {
+            fprintf(stderr, "Error: provider-quota requires <provider> <init_path>\n");
+            return 1;
+        }
+        result = CmdProviderQuota(argv[3], argv[4]);
+    }
+    else if (strcmp(command, "auth-status") == 0) {
         if (argc < 4) {
             fprintf(stderr, "Error: auth-status requires <provider>\n");
             return 1;

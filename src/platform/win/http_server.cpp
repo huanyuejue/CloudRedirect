@@ -8,6 +8,7 @@
 
 #include <WinSock2.h>
 #include <WS2tcpip.h>
+#include <Windows.h>
 #include <iphlpapi.h>
 #include <tcpmib.h>
 #include <thread>
@@ -19,6 +20,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <charconv>
+#include <string_view>
 #include <unordered_map>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -44,6 +47,14 @@ static std::string g_blobRoot; // persistent blob storage directory
 static std::atomic<uint32_t> g_accountId{0}; // Steam account ID for namespace isolation
 static std::atomic<int64_t> g_maxUploadBytes{256 * 1024 * 1024}; // 256 MB default, 0 = unlimited
 static std::mutex g_clientMtx;
+static std::mutex g_transferMtx;
+static constexpr auto kDownloadCacheSweepInterval = std::chrono::minutes(1);
+static std::atomic<uint64_t> g_transferSequence{0};
+struct UploadTransfer {
+    bool decompress;
+    std::optional<std::vector<uint8_t>> memory;
+};
+static std::unordered_map<std::string, UploadTransfer> g_uploadTransfers;
 
 // In-memory blob fallback when disk write fails (antivirus lock, etc).
 struct BlobKey {
@@ -75,6 +86,148 @@ static std::vector<ClientSlot> g_clientSlots;
 static constexpr size_t kMaxClientThreads = 64;
 // At the cap, wait this long for a slot before rejecting (backpressure).
 static constexpr int    kAcceptBackpressureMaxMs = 5000;
+
+static bool HasReparsePoint(const std::filesystem::path& path) {
+    const auto longPath = FileUtil::LongPath(path);
+    const DWORD attributes = GetFileAttributesW(longPath.c_str());
+    return attributes == INVALID_FILE_ATTRIBUTES ||
+           (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+static bool IsDirectoryWithoutReparsePoint(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    return !error && std::filesystem::is_directory(status) && !HasReparsePoint(path);
+}
+
+static bool IsRegularFileWithoutReparsePoint(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    return !error && std::filesystem::is_regular_file(status) && !HasReparsePoint(path);
+}
+
+static std::filesystem::path TransferRoot() {
+    return FileUtil::Utf8ToPath(g_blobRoot) / ".transfers";
+}
+
+static std::filesystem::path TransferPath(const std::string& handle) {
+    return TransferRoot() / FileUtil::Utf8ToPath(handle);
+}
+
+static bool IsLowerHex(std::string_view value) {
+    return std::all_of(value.begin(), value.end(), [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
+
+static bool IsDownloadPayloadName(std::string_view name) {
+    constexpr std::string_view suffix = ".payload";
+    if (!name.ends_with(suffix)) return false;
+    name.remove_suffix(suffix.size());
+    return !name.empty() && name.size() % 2 == 0 && IsLowerHex(name);
+}
+
+static bool ParseLifetime(std::string_view text, std::chrono::seconds& lifetime) {
+    int64_t seconds = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), seconds);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || seconds <= 0)
+        return false;
+    lifetime = std::chrono::seconds(seconds);
+    return true;
+}
+
+static bool IsDownloadHandle(std::string_view handle) {
+    constexpr std::string_view prefix = "downloads/";
+    if (!handle.starts_with(prefix)) return false;
+    handle.remove_prefix(prefix.size());
+    const auto slash = handle.find('/');
+    std::chrono::seconds lifetime;
+    return slash != handle.npos && ParseLifetime(handle.substr(0, slash), lifetime) &&
+        IsDownloadPayloadName(handle.substr(slash + 1));
+}
+
+static bool IsTransferDirectorySafe(const std::filesystem::path& directory) {
+    const auto root = FileUtil::Utf8ToPath(g_blobRoot);
+    if (!IsDirectoryWithoutReparsePoint(root) ||
+        !IsDirectoryWithoutReparsePoint(TransferRoot())) return false;
+    auto current = directory;
+    while (current != TransferRoot()) {
+        if (!IsDirectoryWithoutReparsePoint(current)) return false;
+        current = current.parent_path();
+    }
+    return true;
+}
+
+static bool EnsureTransferDirectory(const std::filesystem::path& directory) {
+    auto current = FileUtil::Utf8ToPath(g_blobRoot);
+    if (!IsDirectoryWithoutReparsePoint(current)) return false;
+    for (const auto& part : directory.lexically_relative(current)) {
+        current /= part;
+        std::error_code error;
+        std::filesystem::create_directory(current, error);
+        if (error || !IsDirectoryWithoutReparsePoint(current)) return false;
+    }
+    return true;
+}
+
+static bool IsTransferDestinationSafe(const std::filesystem::path& path) {
+    if (!IsTransferDirectorySafe(path.parent_path())) return false;
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(path, error);
+    return error == std::errc::no_such_file_or_directory ||
+        (!error && (!std::filesystem::exists(status) || IsRegularFileWithoutReparsePoint(path)));
+}
+
+static void PruneExpiredDownloadDirectoryLocked(const std::filesystem::path& cachePath,
+                                                std::chrono::seconds lifetime,
+                                                std::filesystem::file_time_type now) {
+    if (!IsDirectoryWithoutReparsePoint(cachePath)) return;
+    std::error_code fileError;
+    for (std::filesystem::directory_iterator files(cachePath, fileError), fileEnd;
+         !fileError && files != fileEnd; files.increment(fileError)) {
+        const auto filePath = files->path();
+        const auto filename = FileUtil::PathToUtf8(filePath.filename());
+        if (!IsDownloadPayloadName(filename) ||
+            !IsRegularFileWithoutReparsePoint(filePath)) continue;
+
+        std::error_code timeError;
+        const auto modified = std::filesystem::last_write_time(filePath, timeError);
+        if (timeError || std::chrono::duration_cast<std::chrono::seconds>(now - modified) <= lifetime)
+            continue;
+        if (!IsRegularFileWithoutReparsePoint(filePath)) continue;
+        std::error_code removeError;
+        std::filesystem::remove(filePath, removeError);
+    }
+}
+
+// Caller holds g_transferMtx. Only explicitly published download payloads are
+// eligible; ordinary blobs, uploads, malformed names and reparse points survive.
+static void PruneExpiredDownloadBlobsLocked() {
+    if (g_blobRoot.empty()) return;
+    const auto root = TransferRoot() / "downloads";
+    if (!IsTransferDirectorySafe(root)) return;
+
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::error_code error;
+    for (std::filesystem::directory_iterator directories(root, error), end;
+         !error && directories != end; directories.increment(error)) {
+        const auto directory = directories->path();
+        std::chrono::seconds lifetime;
+        if (ParseLifetime(FileUtil::PathToUtf8(directory.filename()), lifetime))
+            PruneExpiredDownloadDirectoryLocked(directory, lifetime, now);
+    }
+}
+
+static void PruneExpiredDownloadBlobs() {
+    std::lock_guard lock(g_transferMtx);
+    PruneExpiredDownloadBlobsLocked();
+}
+
+static void RefreshDownloadBlobTimestamp(const std::filesystem::path& path) {
+    if (!IsRegularFileWithoutReparsePoint(path)) return;
+    std::error_code error;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), error);
+}
 
 // Decompress Steam's cloud-compression ZIP. Returns false (and leaves out untouched) on non-ZIP or failure.
 static bool TryDecompressZip(const std::vector<uint8_t>& data, std::vector<uint8_t>& out) {
@@ -141,6 +294,54 @@ static std::string BlobPath(uint32_t accountId, uint32_t appId, const std::strin
                        std::to_string(appId) + "\\" + filename;
     for (auto& c : path) { if (c == '/') c = '\\'; }
     return path;
+}
+
+static bool ReadTransferFile(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+    bytes.clear();
+    if (!IsTransferDirectorySafe(path.parent_path()) ||
+        !IsRegularFileWithoutReparsePoint(path)) return false;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    bytes.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    if (!input.bad()) return true;
+    bytes.clear();
+    return false;
+}
+
+static bool UploadSettings(const char* path, std::string& handle, bool& decompress) {
+    constexpr std::string_view prefix = "/transfer/";
+    const std::string_view route(path);
+    if (!route.starts_with(prefix)) return false;
+    handle = route.substr(prefix.size());
+    std::lock_guard lock(g_transferMtx);
+    const auto found = g_uploadTransfers.find(handle);
+    if (found == g_uploadTransfers.end()) return false;
+    decompress = found->second.decompress;
+    return true;
+}
+
+static bool StoreUpload(const std::string& handle, std::vector<uint8_t> bytes) {
+    std::lock_guard lock(g_transferMtx);
+    const auto found = g_uploadTransfers.find(handle);
+    if (found == g_uploadTransfers.end()) return false;
+    const auto path = TransferPath(handle);
+    if (!IsTransferDestinationSafe(path)) return false;
+    if (FileUtil::AtomicWriteBinary(FileUtil::PathToUtf8(path), bytes.data(), bytes.size(), nullptr))
+        found->second.memory.reset();
+    else
+        found->second.memory = std::move(bytes);
+    return true;
+}
+
+// Copy and refresh under the eviction lock. Sending the copied body does not
+// depend on the lifetime of the persisted payload.
+static bool ReadDownload(const std::string& handle, std::vector<uint8_t>& bytes) {
+    if (!IsDownloadHandle(handle)) return false;
+    std::lock_guard lock(g_transferMtx);
+    const auto path = TransferPath(handle);
+    if (!ReadTransferFile(path, bytes)) return false;
+    RefreshDownloadBlobTimestamp(path);
+    return true;
 }
 
 // Parse "/upload/<account>/<app>/<file>" or "/download/..."; rejects "../" after URL decoding.
@@ -257,8 +458,11 @@ static void HandleClient(SOCKET client) {
         uint32_t accountId = 0;
         uint32_t appId = 0;
         std::string filename;
+        std::string uploadHandle;
+        bool decompressUpload = true;
+        const bool temporaryUpload = UploadSettings(path, uploadHandle, decompressUpload);
 
-        if (ParseBlobPath(path, "/upload/", accountId, appId, filename)) {
+        if (temporaryUpload || ParseBlobPath(path, "/upload/", accountId, appId, filename)) {
             // read the full body
             std::vector<uint8_t> bodyData;
             bodyData.reserve(contentLength > 0 ? (size_t)contentLength : 4096);
@@ -297,43 +501,57 @@ static void HandleClient(SOCKET client) {
 
             // Decompress Steam's optional ZIP wrapper so blob storage holds raw content.
             std::vector<uint8_t> decompressed;
-            if (TryDecompressZip(bodyData, decompressed)) {
+            if (decompressUpload && TryDecompressZip(bodyData, decompressed)) {
                 LOG("[HTTP] PUT %s -> decompressed %zu -> %zu bytes",
                     path, bodyData.size(), decompressed.size());
                 bodyData = std::move(decompressed);
             }
 
-            // ec overload: a thrown filesystem_error would leak the socket and wedge the slot.
-            std::string blobPath = BlobPath(accountId, appId, filename);
-            auto parent = FileUtil::Utf8ToPath(blobPath).parent_path();
-            std::error_code mkEc;
-            std::filesystem::create_directories(parent, mkEc);
-            if (mkEc) {
-                LOG("[HTTP] PUT %s -> create_directories '%s' FAILED: %s",
-                    path, FileUtil::PathToUtf8(parent).c_str(), mkEc.message().c_str());
-                const char* errResponse =
-                    "HTTP/1.1 500 Internal Server Error\r\n"
-                    "Content-Length: 0\r\n"
-                    "Connection: close\r\n"
-                    "\r\n";
-                send(client, errResponse, (int)strlen(errResponse), 0);
-                shutdown(client, SD_SEND);
-                closesocket(client);
-                return;
-            }
-
-            // Write blob to disk; stash in memory on failure.
-            DWORD writeErr = 0;
             size_t storedSize = bodyData.size();
-            if (!FileUtil::AtomicWriteBinary(blobPath, bodyData.data(), bodyData.size(), &writeErr)) {
-                LOG("[HTTP] PUT %s -> disk write failed (err=%lu), holding %zu bytes in memory",
-                    path, (unsigned long)writeErr, storedSize);
-                std::lock_guard<std::mutex> lk(g_memBlobMtx);
-                g_memBlobs[{accountId, appId, filename}] = std::move(bodyData);
+            if (temporaryUpload) {
+                if (!StoreUpload(uploadHandle, std::move(bodyData))) {
+                    const char* errResponse =
+                        "HTTP/1.1 500 Internal Server Error\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n"
+                        "\r\n";
+                    send(client, errResponse, (int)strlen(errResponse), 0);
+                    shutdown(client, SD_SEND);
+                    closesocket(client);
+                    return;
+                }
             } else {
-                // Disk write succeeded; clear any stale in-memory entry.
-                std::lock_guard<std::mutex> lk(g_memBlobMtx);
-                g_memBlobs.erase({accountId, appId, filename});
+                // ec overload: a thrown filesystem_error would leak the socket and wedge the slot.
+                std::string blobPath = BlobPath(accountId, appId, filename);
+                auto parent = FileUtil::Utf8ToPath(blobPath).parent_path();
+                std::error_code mkEc;
+                std::filesystem::create_directories(parent, mkEc);
+                if (mkEc) {
+                    LOG("[HTTP] PUT %s -> create_directories '%s' FAILED: %s",
+                        path, FileUtil::PathToUtf8(parent).c_str(), mkEc.message().c_str());
+                    const char* errResponse =
+                        "HTTP/1.1 500 Internal Server Error\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n"
+                        "\r\n";
+                    send(client, errResponse, (int)strlen(errResponse), 0);
+                    shutdown(client, SD_SEND);
+                    closesocket(client);
+                    return;
+                }
+
+                // Write blob to disk; stash in memory on failure.
+                DWORD writeErr = 0;
+                if (!FileUtil::AtomicWriteBinary(blobPath, bodyData.data(), bodyData.size(), &writeErr)) {
+                    LOG("[HTTP] PUT %s -> disk write failed (err=%lu), holding %zu bytes in memory",
+                        path, (unsigned long)writeErr, storedSize);
+                    std::lock_guard<std::mutex> lk(g_memBlobMtx);
+                    g_memBlobs[{accountId, appId, filename}] = std::move(bodyData);
+                } else {
+                    // Disk write succeeded; clear any stale in-memory entry.
+                    std::lock_guard<std::mutex> lk(g_memBlobMtx);
+                    g_memBlobs.erase({accountId, appId, filename});
+                }
             }
             LOG("[HTTP] PUT %s -> stored %zu bytes (app %u, file %s)",
                 path, storedSize, appId, filename.c_str());
@@ -370,11 +588,19 @@ static void HandleClient(SOCKET client) {
         uint32_t accountId = 0;
         uint32_t appId = 0;
         std::string filename;
+        constexpr std::string_view transferPrefix = "/transfer/";
+        const std::string_view route(path);
+        const bool temporaryDownload = route.starts_with(transferPrefix);
 
-        if (ParseBlobPath(path, "/download/", accountId, appId, filename)) {
+        if (temporaryDownload || ParseBlobPath(path, "/download/", accountId, appId, filename)) {
             // Use RetrieveBlob which checks local cache first, then fetches from cloud on-demand
             bool found = false;
-            std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+            std::vector<uint8_t> data;
+            if (temporaryDownload) {
+                found = ReadDownload(std::string(route.substr(transferPrefix.size())), data);
+            } else {
+                data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+            }
 
             if (found) {
                 LOG("[HTTP] GET %s -> serving %zu bytes (app %u, file %s)",
@@ -479,7 +705,12 @@ static bool IsConnectionFromSteam(SOCKET client) {
 
 static void AcceptLoop() {
     LOG("[HTTP] Accept loop started on port %u", g_port.load());
+    auto nextCacheSweep = std::chrono::steady_clock::now() + kDownloadCacheSweepInterval;
     while (g_running.load()) {
+        if (std::chrono::steady_clock::now() >= nextCacheSweep) {
+            PruneExpiredDownloadBlobs();
+            nextCacheSweep = std::chrono::steady_clock::now() + kDownloadCacheSweepInterval;
+        }
         // use select with a timeout so we can check g_running periodically
         fd_set readfds;
         FD_ZERO(&readfds);
@@ -555,6 +786,7 @@ bool Start(const std::string& blobRoot, uint32_t accountId) {
         LOG("[HTTP] create_directories '%s' FAILED: %s (continuing -- later PUT writes will retry)",
             g_blobRoot.c_str(), rootEc.message().c_str());
     }
+    PruneExpiredDownloadBlobs();
     LOG("[HTTP] Blob storage root: %s (accountId=%u)", g_blobRoot.c_str(), g_accountId.load());
 
     WSADATA wsa;
@@ -622,6 +854,18 @@ void Stop() {
             if (slot.thread.joinable()) slot.thread.join();
         }
         g_clientSlots.clear();
+    }
+
+    {
+        std::lock_guard lock(g_transferMtx);
+        for (const auto& [handle, transfer] : g_uploadTransfers) {
+            const auto path = TransferPath(handle);
+            if (!IsTransferDirectorySafe(path.parent_path()) ||
+                !IsRegularFileWithoutReparsePoint(path)) continue;
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+        g_uploadTransfers.clear();
     }
 
     WSACleanup();
@@ -700,10 +944,11 @@ std::vector<uint8_t> ReadBlob(uint32_t accountId, uint32_t appId, const std::str
     if (!ValidateBlobPath(path)) return {};
     std::ifstream f(FileUtil::Utf8ToPath(path), std::ios::binary);
     if (!f) return {};
-    return std::vector<uint8_t>(
+    std::vector<uint8_t> bytes{
         std::istreambuf_iterator<char>(f),
         std::istreambuf_iterator<char>()
-    );
+    };
+    return bytes;
 }
 
 bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename) {
@@ -715,6 +960,63 @@ bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename)
     if (!ValidateBlobPath(path)) return false;
     std::error_code ec;
     return std::filesystem::remove(FileUtil::Utf8ToPath(path), ec);
+}
+
+std::optional<Transfer> PrepareUpload(bool decompress) {
+    if (!g_running.load()) return std::nullopt;
+    std::lock_guard lock(g_transferMtx);
+    const auto directory = TransferRoot() / "uploads";
+    if (!EnsureTransferDirectory(directory)) return std::nullopt;
+    const auto handle = "uploads/" + std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(GetTickCount64()) + "-" + std::to_string(++g_transferSequence) + ".payload";
+    g_uploadTransfers.emplace(handle, UploadTransfer{decompress, std::nullopt});
+    return Transfer{handle, "/transfer/" + handle};
+}
+
+bool ReadUpload(const std::string& handle, std::vector<uint8_t>& bytes) {
+    std::lock_guard lock(g_transferMtx);
+    bytes.clear();
+    const auto found = g_uploadTransfers.find(handle);
+    if (found == g_uploadTransfers.end()) return false;
+    if (found->second.memory) {
+        bytes = *found->second.memory;
+        return true;
+    }
+    return ReadTransferFile(TransferPath(handle), bytes);
+}
+
+std::optional<Transfer> PublishDownload(const std::string& cacheKey,
+                                      const std::vector<uint8_t>& bytes,
+                                      std::chrono::seconds idleLifetime) {
+    if (!g_running.load()) return std::nullopt;
+    std::string encoded;
+    constexpr char hex[] = "0123456789abcdef";
+    encoded.reserve(cacheKey.size() * 2);
+    for (const unsigned char ch : cacheKey) {
+        encoded += hex[ch >> 4];
+        encoded += hex[ch & 0xf];
+    }
+    const auto handle = "downloads/" + std::to_string(idleLifetime.count()) + "/" + encoded + ".payload";
+    std::lock_guard lock(g_transferMtx);
+    const auto path = TransferPath(handle);
+    if (!EnsureTransferDirectory(path.parent_path()) || !IsTransferDestinationSafe(path) ||
+        !FileUtil::AtomicWriteBinary(FileUtil::PathToUtf8(path), bytes.data(), bytes.size(), nullptr))
+        return std::nullopt;
+    RefreshDownloadBlobTimestamp(path);
+    PruneExpiredDownloadBlobsLocked();
+    return Transfer{handle, "/transfer/" + handle};
+}
+
+bool ReleaseTransfer(const std::string& handle) {
+    std::lock_guard lock(g_transferMtx);
+    const bool upload = g_uploadTransfers.erase(handle) != 0;
+    if (!upload && !IsDownloadHandle(handle)) return false;
+    const auto path = TransferPath(handle);
+    if (!IsTransferDirectorySafe(path.parent_path()) ||
+        !IsRegularFileWithoutReparsePoint(path)) return upload;
+    std::error_code error;
+    const bool removed = std::filesystem::remove(path, error);
+    return upload || removed;
 }
 
 } // namespace HttpServer

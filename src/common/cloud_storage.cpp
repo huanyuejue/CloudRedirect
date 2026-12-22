@@ -7,6 +7,9 @@
 #include "s3_provider.h"
 #include "r2_provider.h"
 #include "webdav_provider.h"
+#ifdef _WIN32
+#include "steam760_provider.h"
+#endif
 #include "cloud_metadata_paths.h"
 #include "cloud_staging.h"
 #include "file_util.h"
@@ -3139,7 +3142,7 @@ std::vector<uint32_t> SyncAllFromCloud(uint32_t accountId) {
 } // namespace CloudStorage
 
 // Factory implementation (declared in cloud_provider.h)
-std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
+std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name, CloudProviderView view) {
     // case-insensitive compare
     std::string lower = name;
     for (auto& c : lower) c = (char)tolower((unsigned char)c);
@@ -3147,6 +3150,9 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
     if (lower == "local" || lower == "folder") {
         return std::make_unique<LocalDiskProvider>();
     }
+#ifdef _WIN32
+    if (lower == "steam760") return std::make_unique<Steam760Provider>(view);
+#endif
     // R2 and generic S3 use static access-key credentials with per-request
     // SigV4 signing, not OAuth token refresh, so they need no auth-failure
     // callback. R2 is the Cloudflare-specialized subclass of S3Provider.

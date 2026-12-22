@@ -118,6 +118,11 @@ if(WIN32)
         src/platform/win/http_transport_win.cpp
         src/platform/win/token_store_win.cpp
         src/platform/win/platform_win.cpp
+        src/common/steam760_rpc.cpp
+        src/providers/steam760_client.cpp
+        src/providers/steam760_rpc_backend.cpp
+        src/providers/steam760_provider.cpp
+        src/platform/win/steam760_runtime.cpp
     )
 else()
     set(PLATFORM_SOURCES
@@ -162,7 +167,7 @@ target_compile_definitions(cloud_redirect PRIVATE
 if(WIN32)
     target_include_directories(cloud_redirect PRIVATE src/platform/win)
     target_link_libraries(cloud_redirect PRIVATE
-        Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi
+        Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi bcrypt
     )
     
     # CLI wrapper executable
@@ -448,6 +453,111 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
         target_link_libraries(stats_store_tests PRIVATE pthread dl)
     endif()
     add_test(NAME stats_store_tests COMMAND stats_store_tests)
+endif()
+
+# ── Steam 760 provider tests (Windows) ─────────────────────────────────
+# tests/ is gitignored in this repository; keep the optional block safe for
+# checkouts that do not have the local test sources.
+if(WIN32 AND EXISTS ${CMAKE_SOURCE_DIR}/tests/steam760_rpc_tests.cpp)
+    add_executable(steam760_rpc_tests
+        tests/steam760_rpc_tests.cpp
+        src/common/steam760_rpc.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(steam760_rpc_tests PRIVATE src/common)
+    add_test(NAME steam760_rpc_tests COMMAND steam760_rpc_tests)
+
+    add_executable(steam760_query_tests
+        tests/steam760_query_tests.cpp
+        src/common/steam760_rpc.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(steam760_query_tests PRIVATE src/common)
+    add_test(NAME steam760_query_tests COMMAND steam760_query_tests)
+
+    add_executable(steam760_notification_tests
+        tests/steam760_notification_tests.cpp
+        src/common/steam760_rpc.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(steam760_notification_tests PRIVATE src/common)
+    add_test(NAME steam760_notification_tests COMMAND steam760_notification_tests)
+
+    add_executable(cloud_rpc_backend_tests
+        tests/cloud_rpc_backend_tests.cpp
+        src/providers/steam760_rpc_backend.cpp
+        src/common/steam760_rpc.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(cloud_rpc_backend_tests PRIVATE src/common src/platform/win)
+    add_test(NAME cloud_rpc_backend_tests COMMAND cloud_rpc_backend_tests)
+
+    add_executable(steam760_download_cache_tests
+        tests/steam760_download_cache_tests.cpp
+        src/platform/win/http_server.cpp
+        src/platform/win/http_util.cpp
+        src/platform/win/platform_win.cpp
+        src/common/miniz.c
+        src/common/miniz_tdef.c
+        src/common/miniz_tinfl.c
+        src/common/miniz_zip.c
+    )
+    target_include_directories(steam760_download_cache_tests PRIVATE src/common src/platform/win)
+    target_compile_definitions(steam760_download_cache_tests PRIVATE MINIZ_NO_STDIO)
+    target_link_libraries(steam760_download_cache_tests PRIVATE winhttp ws2_32 iphlpapi Crypt32 Shell32 Advapi32)
+    add_test(NAME steam760_download_cache_tests COMMAND steam760_download_cache_tests)
+
+    add_executable(steam760_provider_tests
+        tests/steam760_provider_tests.cpp
+        src/providers/steam760_provider.cpp
+        src/providers/steam760_client.cpp
+        src/common/coop_yield.cpp
+        src/platform/win/platform_win.cpp
+        src/platform/win/log.cpp
+        src/common/stats_store.cpp
+        src/common/metadata_sync.cpp
+        src/common/vdf.cpp
+        src/common/json.cpp
+        src/common/miniz.c
+        src/common/miniz_tdef.c
+        src/common/miniz_tinfl.c
+        src/common/miniz_zip.c
+    )
+    target_include_directories(steam760_provider_tests PRIVATE src/common src/providers src/platform/win)
+    target_compile_definitions(steam760_provider_tests PRIVATE CR_API_STATIC MINIZ_NO_STDIO CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+    target_link_libraries(steam760_provider_tests PRIVATE Ole32 Crypt32 Shell32 Advapi32 winhttp bcrypt)
+
+    add_executable(steam760_runtime_tests
+        tests/steam760_runtime_tests.cpp
+        src/platform/win/steam760_runtime.cpp
+        src/providers/steam760_client.cpp
+        src/common/protobuf.cpp
+        src/common/steam760_rpc.cpp
+        src/common/coop_yield.cpp
+        src/platform/win/http_server.cpp
+        src/platform/win/http_util.cpp
+        src/platform/win/platform_win.cpp
+        src/common/miniz.c
+        src/common/miniz_tdef.c
+        src/common/miniz_tinfl.c
+        src/common/miniz_zip.c
+    )
+    target_include_directories(steam760_runtime_tests PRIVATE src/common src/providers src/platform/win)
+    target_compile_definitions(steam760_runtime_tests PRIVATE MINIZ_NO_STDIO)
+    target_link_libraries(steam760_runtime_tests PRIVATE winhttp bcrypt ws2_32 iphlpapi Crypt32 Shell32 Advapi32)
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_library(steam760_client_fixture SHARED tests/steam760_client_fixture.cpp)
+        target_compile_definitions(steam760_client_fixture PRIVATE NOMINMAX UNICODE _UNICODE)
+        target_link_libraries(steam760_client_fixture PRIVATE bcrypt)
+        add_test(NAME steam760_provider_protocol_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tests/steam760_native_protocol_test.py"
+            "$<TARGET_FILE:steam760_provider_tests>" "$<TARGET_FILE:steam760_client_fixture>")
+        add_test(NAME steam760_runtime_protocol_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_SOURCE_DIR}/tests/steam760_native_protocol_test.py"
+            "$<TARGET_FILE:steam760_runtime_tests>" "$<TARGET_FILE:steam760_client_fixture>" --mode runtime)
+    endif()
 endif()
 
 # ── UI (Windows only) ───────────────────────────────────────────────────
