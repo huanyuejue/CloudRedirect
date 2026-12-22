@@ -851,7 +851,6 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     std::string machineName = GetMachineName();
 
     std::unordered_set<std::string> rootTokens;
-    bool appHasUfsRules = true; // assume yes until proven otherwise
     {
         SetRpcCrashContext("GetChangelist:root-token-cache", "Cloud.GetAppFileChangelist#1", appId);
         std::lock_guard<std::mutex> lock(g_rootTokenMutex);
@@ -875,16 +874,15 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             }
         }
     }
-    // No disk tokens: skip cloud download for apps with no UFS rules.
+    // A fresh PC has no token files yet. The bucket's root_token/file_tokens are
+    // authoritative for path restoration even when local UFS-rule discovery is
+    // unavailable (for example a new Steam client with a sharded appinfo cache).
     if (rootTokens.empty()) {
+        if (!files.empty())
+            rootTokens = CloudStorage::LoadRootTokens(accountId, appId);
         std::string steamPath = CloudIntercept::GetSteamPath();
         if (!steamPath.empty()) {
             auto scanResult = AutoCloudScan::GetFileList(steamPath, accountId, appId);
-            appHasUfsRules = scanResult.hasRules;
-            if (appHasUfsRules) {
-                // Has rules but no tokens on disk -- fall back to full cloud load.
-                rootTokens = CloudStorage::LoadRootTokens(accountId, appId);
-            }
             for (const auto& fe : scanResult.files) {
                 if (!fe.rootToken.empty()) rootTokens.insert(fe.rootToken);
             }
@@ -902,7 +900,6 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     }
 
     // Snapshot file -> root-token map; same straddle gate as root tokens.
-    // No UFS rules: skip cloud download.
     std::unordered_map<std::string, std::string> fileTokenSnapshot;
     bool needsDiskLoad = false;
     {
@@ -917,9 +914,9 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     }
     if (needsDiskLoad) {
         SetRpcCrashContext("GetChangelist:file-token-disk", "Cloud.GetAppFileChangelist#1", appId);
-        auto loaded = appHasUfsRules
-            ? CloudStorage::LoadFileTokens(accountId, appId)
-            : LocalMetadataStore::LoadFileTokens(accountId, appId);
+        auto loaded = files.empty()
+            ? LocalMetadataStore::LoadFileTokens(accountId, appId)
+            : CloudStorage::LoadFileTokens(accountId, appId);
         std::lock_guard<std::mutex> lock(g_fileTokensMutex);
         auto it = g_fileTokens.find(appKey);
         if (it != g_fileTokens.end()) {
