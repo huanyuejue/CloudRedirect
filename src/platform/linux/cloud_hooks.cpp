@@ -472,13 +472,17 @@ static void EnsureInitialized() {
                 return std::string();
             },
             // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
-            [](uint32_t appId) -> std::string {
+            [](uint32_t appId, bool* definitiveMissing) -> std::string {
+                if (definitiveMissing) *definitiveMissing = false;
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return std::string();
                 uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return std::string();
                 std::vector<uint8_t> data;
-                if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))
+                const auto fetched = CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data);
+                if (definitiveMissing)
+                    *definitiveMissing = fetched == CloudStorage::MetadataFetch::Missing;
+                if (fetched == CloudStorage::MetadataFetch::Ok && !data.empty())
                     return std::string(reinterpret_cast<const char*>(data.data()), data.size());
                 return std::string();
             });

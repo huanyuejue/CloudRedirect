@@ -144,21 +144,34 @@ bool Steam760Provider::Upload(const std::string& path, const uint8_t* data, size
     }
 }
 
-bool Steam760Provider::Download(const std::string& path, std::vector<uint8_t>& outData) {
+ICloudProvider::DownloadStatus Steam760Provider::DownloadWithStatus(
+    const std::string& path, std::vector<uint8_t>& outData) {
     outData.clear();
     uint32_t expected = 0;
     if (!initialized_.load() ||
-        !LogicalPath(path, false, view_ == CloudProviderView::Repository, expected)) return false;
+        !LogicalPath(path, false, view_ == CloudProviderView::Repository, expected))
+        return DownloadStatus::Error;
     try {
         Steam760Native::Client client(steamPath_);
-        if (client.AccountId() != expected) return false;
+        if (client.AccountId() != expected) return DownloadStatus::Error;
         return RetryWhileGameBatch("download", [&] {
-            return client.Read(NativePath(path), outData);
+            return client.Read(NativePath(path), outData) ? DownloadStatus::Ok
+                                                          : DownloadStatus::Error;
         });
+    } catch (const Steam760Native::Error& error) {
+        // 760 reports an absent path as FileNotFound. That is an expected answer
+        // for existence probes, not a failure worth logging as an error.
+        if (error.result == 9) return DownloadStatus::Missing;
+        Failure("download", error);
+        return DownloadStatus::Error;
     } catch (const std::runtime_error& error) {
         Failure("download", error);
-        return false;
+        return DownloadStatus::Error;
     }
+}
+
+bool Steam760Provider::Download(const std::string& path, std::vector<uint8_t>& outData) {
+    return DownloadWithStatus(path, outData) == DownloadStatus::Ok;
 }
 
 bool Steam760Provider::Remove(const std::string& path) {

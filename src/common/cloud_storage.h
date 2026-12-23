@@ -102,8 +102,9 @@ enum class MetadataFetch { Ok, Missing, Error };
 MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     const char* canonicalName, std::vector<uint8_t>& outData);
 // Download the first-format per-app playtime blob (account-scope
-// <acct>/0/blobs/Playtime/<appId>.bin). False if absent/unavailable. Migration-only.
-bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
+// <acct>/0/blobs/Playtime/<appId>.bin). Missing means the provider confirmed
+// that the file is absent, so migration can stop probing; Error stays retryable.
+MetadataFetch DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     std::vector<uint8_t>& outData);
 bool UploadCloudMetadataText(uint32_t accountId, uint32_t appId,
     const char* name, const std::string& content);

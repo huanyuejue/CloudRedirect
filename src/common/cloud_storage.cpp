@@ -624,27 +624,30 @@ bool DownloadCloudMetadataWithLegacyFallback(uint32_t accountId, uint32_t appId,
         if (!legacyName || !*legacyName) return false;
         std::string legacyPath = CloudMetadataPath(accountId, appId, legacyName);
         if (IsKnownMissingMetadataPath(legacyPath)) return false;
-        if (!g_provider->Download(legacyPath, outData)) return false;
+        if (g_provider->DownloadWithStatus(legacyPath, outData) != ICloudProvider::DownloadStatus::Ok)
+            return false;
         if (outUsedLegacy) *outUsedLegacy = true;
         ClearMissingMetadataPath(legacyPath);
         return true;
     }
 
-    if (g_provider->Download(canonicalPath, outData)) {
+    const auto canonicalDownload = g_provider->DownloadWithStatus(canonicalPath, outData);
+    if (canonicalDownload == ICloudProvider::DownloadStatus::Ok) {
         ClearMissingMetadataPath(canonicalPath);
         return true;
     }
 
-    if (!legacyName || !*legacyName) return false;
-    auto canonicalStatus = g_provider->CheckExists(canonicalPath);
-    if (canonicalStatus != ICloudProvider::ExistsStatus::Missing) {
-        return false;
+    if (canonicalDownload == ICloudProvider::DownloadStatus::Error) {
+        if (!legacyName || !*legacyName) return false;
+        auto canonicalStatus = g_provider->CheckExists(canonicalPath);
+        if (canonicalStatus != ICloudProvider::ExistsStatus::Missing) return false;
     }
     if (cacheableMissing) MarkMissingMetadataPath(canonicalPath);
+    if (!legacyName || !*legacyName) return false;
 
     std::string legacyPath = CloudMetadataPath(accountId, appId, legacyName);
     if (cacheableMissing && IsKnownMissingMetadataPath(legacyPath)) return false;
-    if (!g_provider->Download(legacyPath, outData)) {
+    if (g_provider->DownloadWithStatus(legacyPath, outData) != ICloudProvider::DownloadStatus::Ok) {
         return false;
     }
     if (outUsedLegacy) *outUsedLegacy = true;
@@ -666,9 +669,15 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     if (cacheableMissing && IsKnownMissingMetadataPath(canonicalPath))
         return MetadataFetch::Missing;
 
-    if (g_provider->Download(canonicalPath, outData)) {
+    const auto canonicalDownload = g_provider->DownloadWithStatus(canonicalPath, outData);
+    if (canonicalDownload == ICloudProvider::DownloadStatus::Ok) {
         ClearMissingMetadataPath(canonicalPath);
         return MetadataFetch::Ok;
+    }
+
+    if (canonicalDownload == ICloudProvider::DownloadStatus::Missing) {
+        if (cacheableMissing) MarkMissingMetadataPath(canonicalPath);
+        return MetadataFetch::Missing;
     }
 
     auto status = g_provider->CheckExists(canonicalPath);
@@ -679,13 +688,17 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     return MetadataFetch::Error;
 }
 
-bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
-                                std::vector<uint8_t>& outData) {
+MetadataFetch DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
+                                         std::vector<uint8_t>& outData) {
     outData.clear();
-    if (!g_provider || !g_provider->IsAuthenticated()) return false;
+    if (!g_provider || !g_provider->IsAuthenticated()) return MetadataFetch::Error;
     std::string path = CloudBlobPath(accountId, CloudIntercept::kAccountScopeAppId,
                                      CloudIntercept::AccountPlaytimeFilename(appId));
-    return g_provider->Download(path, outData) && !outData.empty();
+    const auto status = g_provider->DownloadWithStatus(path, outData);
+    if (status == ICloudProvider::DownloadStatus::Ok)
+        return outData.empty() ? MetadataFetch::Error : MetadataFetch::Ok;
+    return status == ICloudProvider::DownloadStatus::Missing ? MetadataFetch::Missing
+                                                             : MetadataFetch::Error;
 }
 
 static void EnqueueCloudDelete(const std::string& cloudPath) {

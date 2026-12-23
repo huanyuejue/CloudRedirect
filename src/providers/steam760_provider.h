@@ -27,6 +27,8 @@ public:
     bool IsAuthenticated() const override { return initialized_.load(); }
     bool Upload(const std::string& path, const uint8_t* data, size_t len) override;
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
+    DownloadStatus DownloadWithStatus(const std::string& path,
+                                      std::vector<uint8_t>& outData) override;
     bool Remove(const std::string& path) override;
     ExistsStatus CheckExists(const std::string& path) override;
     // List and inherited ListSubfolders throw on failure; ListChecked retains

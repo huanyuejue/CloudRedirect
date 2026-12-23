@@ -17,8 +17,10 @@ using CloudPushAllFn =
     std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
 // Read one legacy per-app blob for migration into the account blob.
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
-// Read one legacy Playtime/<appId>.bin for migration recovery.
-using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+// Read one legacy Playtime/<appId>.bin for migration recovery. outDefinitiveMissing
+// is set when the provider confirmed the file is absent (not a transient error).
+using CloudPullLegacyPlaytimeFn =
+    std::function<std::string(uint32_t appId, bool* outDefinitiveMissing)>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);

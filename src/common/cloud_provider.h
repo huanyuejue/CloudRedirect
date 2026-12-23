@@ -53,6 +53,14 @@ public:
     virtual bool Download(const std::string& path,
                           std::vector<uint8_t>& outData) = 0;
 
+    // Distinguishes a definite not-found response from a transient failure.
+    // Providers that cannot tell the two apart keep the conservative Error answer.
+    enum class DownloadStatus { Ok, Missing, Error };
+    virtual DownloadStatus DownloadWithStatus(const std::string& path,
+                                              std::vector<uint8_t>& outData) {
+        return Download(path, outData) ? DownloadStatus::Ok : DownloadStatus::Error;
+    }
+
     virtual bool Remove(const std::string& path) = 0;
 
     virtual ExistsStatus CheckExists(const std::string& path) = 0;

@@ -5170,12 +5170,49 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         LOG("[NS] No config.json at %s -- local-only mode", configPath.c_str());
     }
 
+    // Steam 760 的存储从引入起就使用 account-scope stats blob，不存在 2.2.x/2.3.x
+    // 的逐 App 旧布局。对它逐个 App 做 legacy 探测只会在清数据/新环境启动时制造
+    // 数百次 EResult 9，并且每次都要新建 760 客户端，抢占 Steam 的 RPC 和 CPU。
+    // 因此 760 不注册这两个旧格式云端拉取回调；本地旧文件扫描不受影响。
+    const bool legacyCloudStatsPossible =
+        !provider || std::string(provider->Name()) != "Steam Cloud 760";
     CloudStorage::Init(cloudRoot, std::move(provider));
     g_startupMetadataScheduled.store(false);
 
     // Native stats / playtime store (cloud-backed). Must come after CloudStorage.
     // Stats sync as one account-wide blob at <accountId>/0/stats.json (appId ->
     // stats JSON), not one blob per app (a Drive round-trip per app at startup).
+    StatsStore::CloudPullLegacyFn pullLegacy;
+    StatsStore::CloudPullLegacyPlaytimeFn pullLegacyPlaytime;
+    if (legacyCloudStatsPossible) {
+        // pullLegacy: read one app's old per-app blob for migration into the account blob.
+        pullLegacy = [](uint32_t appId) -> std::string {
+            CloudStorage::InflightSyncScope guard;
+            if (!guard.entered) return std::string();
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return std::string();
+            std::vector<uint8_t> data;
+            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
+                    accountId, appId, "stats.json", nullptr, data) && !data.empty())
+                return std::string(reinterpret_cast<const char*>(data.data()), data.size());
+            return std::string();
+        };
+        // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
+        pullLegacyPlaytime = [](uint32_t appId, bool* definitiveMissing) -> std::string {
+            if (definitiveMissing) *definitiveMissing = false;
+            CloudStorage::InflightSyncScope guard;
+            if (!guard.entered) return std::string();
+            uint32_t accountId = GetAccountId();
+            if (accountId == 0) return std::string();
+            std::vector<uint8_t> data;
+            const auto fetched = CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data);
+            if (definitiveMissing)
+                *definitiveMissing = fetched == CloudStorage::MetadataFetch::Missing;
+            if (fetched == CloudStorage::MetadataFetch::Ok && !data.empty())
+                return std::string(reinterpret_cast<const char*>(data.data()), data.size());
+            return std::string();
+        };
+    }
     StatsStore::SetCloudProvider(
         // pullAll: one download of the account blob, split into per-app entries.
         [](std::unordered_map<uint32_t, std::string>& out) -> bool {
@@ -5250,29 +5287,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             CloudStorage::UploadCloudMetadataTextAsync(
                 accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
         },
-        // pullLegacy: read one app's old per-app blob for migration into the account blob.
-        [](uint32_t appId) -> std::string {
-            CloudStorage::InflightSyncScope guard;
-            if (!guard.entered) return std::string();
-            uint32_t accountId = GetAccountId();
-            if (accountId == 0) return std::string();
-            std::vector<uint8_t> data;
-            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                    accountId, appId, "stats.json", nullptr, data) && !data.empty())
-                return std::string(reinterpret_cast<const char*>(data.data()), data.size());
-            return std::string();
-        },
-        // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
-        [](uint32_t appId) -> std::string {
-            CloudStorage::InflightSyncScope guard;
-            if (!guard.entered) return std::string();
-            uint32_t accountId = GetAccountId();
-            if (accountId == 0) return std::string();
-            std::vector<uint8_t> data;
-            if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))
-                return std::string(reinterpret_cast<const char*>(data.data()), data.size());
-            return std::string();
-        });
+        std::move(pullLegacy), std::move(pullLegacyPlaytime));
     // Restrict all playtime/stats tracking to namespace/lua apps only -- real
     // owned games must never have their playtime recorded or synced.
     StatsHandlers::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
